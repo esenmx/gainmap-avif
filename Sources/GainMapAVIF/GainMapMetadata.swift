@@ -47,8 +47,19 @@ private struct Bytes {
     return int
   }
 
+  func read(_ at: inout Int, size: Int) throws -> Int {
+    let value = try uint(at, size: size)
+    at += size
+    return value
+  }
+
+  /// An unsigned field of 0, 4 or 8 bytes: the widths `iloc` declares for its own fields.
+  func ilocField(_ at: inout Int, size: Int) throws -> Int {
+    guard size == 0 || size == 4 || size == 8 else { throw GainMapAVIFError("AVIF: an iloc field of \(size) bytes") }
+    return try read(&at, size: size)
+  }
+
   func u8(_ at: Int) throws -> Int { try uint(at, size: 1) }
-  func u16(_ at: Int) throws -> Int { try uint(at, size: 2) }
   func u32(_ at: Int) throws -> Int { try uint(at, size: 4) }
 
   func fourCC(_ at: Int) throws -> String {
@@ -83,12 +94,6 @@ private func boxes(in file: Bytes, from: Int, to: Int) throws -> [Box] {
   return boxes
 }
 
-/// An unsigned field of 0, 4 or 8 bytes: the widths `iloc` declares for its own fields.
-private func field(_ file: Bytes, at: Int, size: Int) throws -> Int {
-  guard size == 0 || size == 4 || size == 8 else { throw GainMapAVIFError("AVIF: an iloc field of \(size) bytes") }
-  return try file.uint(at, size: size)
-}
-
 /// The id of the file's `tmap` item, the gain map's metadata, if it has one.
 private func tmapItem(in file: Bytes, iinf: Box) throws -> Int? {
   // A FullBox (version + flags, 4 bytes), then the entry count: 16 bits in version 0, else 32.
@@ -108,32 +113,25 @@ private func tmapItem(in file: Bytes, iinf: Box) throws -> Int? {
 /// Where in the file the item's bytes start, by `iloc`.
 private func itemStart(in file: Bytes, iloc: Box, item: Int) throws -> Int? {
   let version = try file.u8(iloc.start)
-  let wide = version >= 2
+  let idSize = version >= 2 ? 4 : 2
   var at = iloc.start + 4
-  let sizes = try file.u16(at)
-  at += 2
-  let offsetSize = sizes >> 12
-  let lengthSize = (sizes >> 8) & 15
-  let baseOffsetSize = (sizes >> 4) & 15
-  let indexSize = version == 0 ? 0 : sizes & 15
-  let count = try file.uint(at, size: wide ? 4 : 2)
-  at += wide ? 4 : 2
-  for _ in 0..<count {
-    let id = try file.uint(at, size: wide ? 4 : 2)
-    at += wide ? 4 : 2
+  let sizes = try file.read(&at, size: 2)
+  let (offsetSize, lengthSize, baseOffsetSize, indexSize) = (
+    sizes >> 12, (sizes >> 8) & 15, (sizes >> 4) & 15, version == 0 ? 0 : sizes & 15
+  )
+  for _ in 0..<(try file.read(&at, size: idSize)) {
+    let id = try file.read(&at, size: idSize)
     // construction_method. 0: an offset into the file, the only one libavif writes for it.
-    let method = version == 0 ? 0 : try file.u16(at) & 15
-    at += version == 0 ? 0 : 2
+    let method = version == 0 ? 0 : try file.read(&at, size: 2) & 15
     at += 2  // data_reference_index
-    let base = try field(file, at: at, size: baseOffsetSize)
-    at += baseOffsetSize
-    let extents = try file.u16(at)
-    at += 2
+    let base = try file.ilocField(&at, size: baseOffsetSize)
+    let extents = try file.read(&at, size: 2)
     var first: Int?
     for _ in 0..<extents {
       at += indexSize
-      if first == nil { first = base + (try field(file, at: at, size: offsetSize)) }
-      at += offsetSize + lengthSize
+      let offset = try file.ilocField(&at, size: offsetSize)
+      if first == nil { first = base + offset }
+      at += lengthSize
     }
     guard id == item else { continue }
     guard method == 0, let first else {

@@ -65,6 +65,8 @@ package func encodeVariants(_ request: EncodeRequest) async throws -> DynamicRan
   let range = try renderRenditions(of: request.source, into: staging, widths: request.widths, crop: request.crop)
   let renditions = RenditionFiles(directory: staging)
   func staged(_ width: Int) -> URL { staging.appending(path: "out-\(width).avif") }
+  let displayP3CICP = "12/13/6"  // Display P3: a wide-gamut SDR base, the gamut an iPhone captures
+  let baseFlags = ["-q", String(request.quality.base), "-d", "10", "-s", "4", "-j", "all"]
 
   for width in request.widths {
     let out = staged(width)
@@ -72,17 +74,14 @@ package func encodeVariants(_ request: EncodeRequest) async throws -> DynamicRan
     case .hdr:
       // libavif does the muxing, not ImageIO: browsers that decode with libavif refused the gain-map
       // AVIFs ImageIO wrote when this was built (README, "Findings").
-      try await LibavifTool.avifgainmaputil.run([
-        "combine", renditions.base(width).path, renditions.alternate(width).path, out.path,
-        "--cicp-base", "12/13/6",  // Display P3: a wide-gamut SDR base, the gamut an iPhone captures
-        "--cicp-alternate", "9/16/9",  // BT.2020, PQ
-        "-q", String(request.quality.base),
-        "--qgain-map", String(request.quality.gainMap),
-        "--downscaling", "2",  // half-resolution gain map; renderers upscale it
-        "-d", "10",
-        "-s", "4",
-        "-j", "all",
-      ])
+      try await LibavifTool.avifgainmaputil.run(
+        [
+          "combine", renditions.base(width).path, renditions.alternate(width).path, out.path,
+          "--cicp-base", displayP3CICP,
+          "--cicp-alternate", "9/16/9",  // BT.2020, PQ
+          "--qgain-map", String(request.quality.gainMap),
+          "--downscaling", "2",  // half-resolution gain map; renderers upscale it
+        ] + baseFlags)
       // libavif can give the SDR base a sliver of HDR headroom, and Safari may then draw the file SDR.
       let fixed = try withSDRBase(Data(contentsOf: out))
       try fixed.write(to: out)
@@ -96,10 +95,8 @@ package func encodeVariants(_ request: EncodeRequest) async throws -> DynamicRan
       // The strictest parser in the chain accepts what ships.
       try await LibavifTool.avifgainmaputil.run(["printmetadata", out.path])
     case .sdr:
-      try await LibavifTool.avifenc.run([
-        "--cicp", "12/13/6", "-q", String(request.quality.base), "-d", "10", "-s", "4", "-j", "all",
-        renditions.base(width).path, out.path,
-      ])
+      try await LibavifTool.avifenc.run(
+        ["--cicp", displayP3CICP] + baseFlags + [renditions.base(width).path, out.path])
     }
     // Whitespace-tolerant: avifdec pads its columns, and that is not a contract.
     let info = try await LibavifTool.avifdec.run(["--info", out.path])

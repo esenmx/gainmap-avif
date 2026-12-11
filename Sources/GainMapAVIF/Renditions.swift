@@ -27,7 +27,7 @@ package struct SquareCrop: Equatable, Sendable {
 }
 
 /// Where the rendition of one width waits for the encoder.
-package struct RenditionFiles {
+struct RenditionFiles {
   let directory: URL
 
   /// SDR rendition, Display P3, 16-bit: a wide-gamut base for 10-bit AVIF without banding in skies.
@@ -39,7 +39,7 @@ package struct RenditionFiles {
 /// Renders `source` at each width into `directory`: an SDR PNG for every width, and beside it an HDR
 /// one when the source carries a gain map. Metadata is stripped (a phone's EXIF carries GPS) and the
 /// orientation baked in. The crop is cut before scaling, identically for both renditions.
-package func renderRenditions(
+func renderRenditions(
   of source: URL,
   into directory: URL,
   widths: [Int],

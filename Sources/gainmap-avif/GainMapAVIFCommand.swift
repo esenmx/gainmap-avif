@@ -74,12 +74,12 @@ struct Encode: AsyncParsableCommand {
   }
 
   func run() async throws {
-    let source = URL(fileURLWithPath: input)
+    let source = URL(filePath: input)
     let range = try await encodeVariants(
       EncodeRequest(
         source: source,
         widths: widths,
-        outputDirectory: URL(fileURLWithPath: output, isDirectory: true),
+        outputDirectory: URL(filePath: output, directoryHint: .isDirectory),
         name: name ?? source.deletingPathExtension().lastPathComponent,
         quality: Quality(base: quality, gainMap: gainMapQuality),
         crop: crop))
@@ -103,7 +103,7 @@ struct Meta: ParsableCommand {
   func run() throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-    let json = try encoder.encode(photoMetadata(of: URL(fileURLWithPath: input)))
+    let json = try encoder.encode(photoMetadata(of: URL(filePath: input)))
     print(String(decoding: json, as: UTF8.self))
   }
 }
@@ -128,7 +128,7 @@ struct Check: ParsableCommand {
     var gainMaps = 0
     var claiming = 0
     for file in files {
-      let url = URL(fileURLWithPath: file)
+      let url = URL(filePath: file)
       let avif = try Data(contentsOf: url)
       let headroom: BaseHeadroom?
       do {

@@ -32,12 +32,11 @@ package func photoMetadata(of source: URL) throws -> PhotoMetadata {
   let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [String: Any] ?? [:]
   let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
   let gps = properties[kCGImagePropertyGPSDictionary as String] as? [String: Any]
-  var latitude = gps?[kCGImagePropertyGPSLatitude as String] as? Double
-  var longitude = gps?[kCGImagePropertyGPSLongitude as String] as? Double
-  if gps?[kCGImagePropertyGPSLatitudeRef as String] as? String == "S", let value = latitude { latitude = -value }
-  if gps?[kCGImagePropertyGPSLongitudeRef as String] as? String == "W", let value = longitude { longitude = -value }
+  func signed(_ key: CFString, ref: CFString, negative: String) -> Double? {
+    (gps?[key as String] as? Double).map { gps?[ref as String] as? String == negative ? -$0 : $0 }
+  }
   return PhotoMetadata(
     date: exif?[kCGImagePropertyExifDateTimeOriginal as String] as? String,
-    latitude: latitude,
-    longitude: longitude)
+    latitude: signed(kCGImagePropertyGPSLatitude, ref: kCGImagePropertyGPSLatitudeRef, negative: "S"),
+    longitude: signed(kCGImagePropertyGPSLongitude, ref: kCGImagePropertyGPSLongitudeRef, negative: "W"))
 }
