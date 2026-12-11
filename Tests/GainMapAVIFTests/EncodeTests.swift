@@ -1,7 +1,9 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 @testable import GainMapAVIF
 
@@ -11,7 +13,7 @@ import Testing
 
 private let photoSize = CGSize(width: 640, height: 480)
 
-private func syntheticPhoto(gainMap: Bool, in directory: URL) throws -> URL {
+func syntheticPhoto(gainMap: Bool, in directory: URL) throws -> URL {
   let gradient = CIFilter.linearGradient()
   gradient.point0 = .zero
   gradient.point1 = CGPoint(x: photoSize.width, y: photoSize.height)
@@ -39,7 +41,7 @@ private func syntheticPhoto(gainMap: Bool, in directory: URL) throws -> URL {
   return url
 }
 
-private func withScratchDirectory<T>(_ body: (URL) async throws -> T) async throws -> T {
+func withScratchDirectory<T>(_ body: (URL) async throws -> T) async throws -> T {
   let directory = FileManager.default.temporaryDirectory.appending(path: "gainmap-avif-tests-\(UUID().uuidString)")
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: directory) }
@@ -59,14 +61,27 @@ private func info(of file: URL) async throws -> [String: String] {
 
 private let unknown = PhotoMetadata(date: nil, latitude: nil, longitude: nil)
 
+private func withSyntheticEncode(
+  gainMap: Bool,
+  widths: [Int],
+  name: String = "photo",
+  crop: SquareCrop? = nil,
+  _ body: (EncodeRequest) async throws -> Void
+) async throws {
+  try await withScratchDirectory { directory in
+    let request = EncodeRequest(
+      source: try syntheticPhoto(gainMap: gainMap, in: directory),
+      widths: widths,
+      outputDirectory: directory.appending(path: "out"),
+      name: name,
+      crop: crop)
+    try await body(request)
+  }
+}
+
 @Suite struct EncodeTests {
   @Test func aPhotoWithAGainMapBecomesGainMapAVIFsWhoseBaseClaimsNoHeadroom() async throws {
-    try await withScratchDirectory { directory in
-      let request = EncodeRequest(
-        source: try syntheticPhoto(gainMap: true, in: directory),
-        widths: [160, 320],
-        outputDirectory: directory.appending(path: "out"),
-        name: "photo")
+    try await withSyntheticEncode(gainMap: true, widths: [160, 320]) { request in
       #expect(try await encodeVariants(request) == .hdr)
       for width in request.widths {
         let headroom = try #require(try baseHeadroom(of: Data(contentsOf: request.output(width))))
@@ -84,12 +99,7 @@ private let unknown = PhotoMetadata(date: nil, latitude: nil, longitude: nil)
   }
 
   @Test func aPhotoWithoutOneBecomesPlainAVIFs() async throws {
-    try await withScratchDirectory { directory in
-      let request = EncodeRequest(
-        source: try syntheticPhoto(gainMap: false, in: directory),
-        widths: [160],
-        outputDirectory: directory.appending(path: "out"),
-        name: "plain")
+    try await withSyntheticEncode(gainMap: false, widths: [160], name: "plain") { request in
       #expect(try await encodeVariants(request) == .sdr)
       #expect(try baseHeadroom(of: Data(contentsOf: request.output(160))) == nil)
       let info = try await info(of: request.output(160))
@@ -100,13 +110,9 @@ private let unknown = PhotoMetadata(date: nil, latitude: nil, longitude: nil)
   }
 
   @Test func aCropCutsASquare() async throws {
-    try await withScratchDirectory { directory in
-      let request = EncodeRequest(
-        source: try syntheticPhoto(gainMap: true, in: directory),
-        widths: [120],
-        outputDirectory: directory.appending(path: "out"),
-        name: "square",
-        crop: SquareCrop("0.5,0.5,0.5"))
+    try await withSyntheticEncode(
+      gainMap: true, widths: [120], name: "square", crop: SquareCrop("0.5,0.5,0.5")
+    ) { request in
       try await encodeVariants(request)
       #expect(try await info(of: request.output(120))["Resolution"] == "120x120")
     }
@@ -114,12 +120,7 @@ private let unknown = PhotoMetadata(date: nil, latitude: nil, longitude: nil)
 
   // All or nothing: a width the source cannot give fails the run before a single file is written.
   @Test func aSourceNarrowerThanAWidthWritesNothing() async throws {
-    try await withScratchDirectory { directory in
-      let request = EncodeRequest(
-        source: try syntheticPhoto(gainMap: true, in: directory),
-        widths: [160, 641],
-        outputDirectory: directory.appending(path: "out"),
-        name: "photo")
+    try await withSyntheticEncode(gainMap: true, widths: [160, 641]) { request in
       await #expect(throws: GainMapAVIFError("image width 640px is smaller than the largest target 641px")) {
         try await encodeVariants(request)
       }
@@ -140,6 +141,134 @@ private let unknown = PhotoMetadata(date: nil, latitude: nil, longitude: nil)
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
     #expect(String(decoding: try encoder.encode(unknown), as: UTF8.self) == #"{"date":null,"lat":null,"lon":null}"#)
+  }
+
+  @Test func aCropUsesTopLeftOrigin() async throws {
+    try await withScratchDirectory { directory in
+      let context = CIContext()
+      let colorSpace = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+      let black = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 200, height: 200))
+      let topWhite = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 100, width: 200, height: 100))
+      let source = directory.appending(path: "split.png")
+      try context.writePNGRepresentation(
+        of: topWhite.composited(over: black), to: source, format: .RGBA8, colorSpace: colorSpace)
+
+      let outDir = directory.appending(path: "out")
+      for (name, cy) in [("top", 0.25), ("bottom", 0.75)] {
+        let request = EncodeRequest(
+          source: source, widths: [80], outputDirectory: outDir, name: name,
+          crop: SquareCrop("0.5,\(cy),0.4"))
+        try await encodeVariants(request)
+      }
+
+      func centerRed(of url: URL) throws -> UInt8 {
+        let image = try #require(CIImage(contentsOf: url))
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(
+          image, toBitmap: &pixel, rowBytes: 4,
+          bounds: CGRect(x: 40, y: 40, width: 1, height: 1), format: .RGBA8, colorSpace: colorSpace)
+        return pixel[0]
+      }
+      #expect(try centerRed(of: outDir.appending(path: "top-80.avif")) > 200)
+      #expect(try centerRed(of: outDir.appending(path: "bottom-80.avif")) < 50)
+    }
+  }
+
+  @Test func aCropLeavingTheImageIsRefused() async throws {
+    try await withSyntheticEncode(
+      gainMap: true, widths: [120], crop: SquareCrop("0.1,0.5,0.5")
+    ) { request in
+      await #expect(throws: GainMapAVIFError("the crop leaves the image")) {
+        try await encodeVariants(request)
+      }
+    }
+  }
+
+  @Test func aCroppedSourceNarrowerThanAWidthIsRefused() async throws {
+    try await withSyntheticEncode(
+      gainMap: true, widths: [300], crop: SquareCrop("0.5,0.5,0.5")
+    ) { request in
+      await #expect(throws: GainMapAVIFError("image width 240px is smaller than the largest target 300px")) {
+        try await encodeVariants(request)
+      }
+    }
+  }
+
+  @Test func bakesEXIFOrientationBeforeScaling() async throws {
+    try await withScratchDirectory { directory in
+      let colorSpace = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+      let image = CIImage(color: .white).cropped(to: CGRect(origin: .zero, size: photoSize))
+      let cgImage = try #require(CIContext().createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: colorSpace))
+      let source = directory.appending(path: "rotated.jpg")
+      let destination = try #require(
+        CGImageDestinationCreateWithURL(source as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+      CGImageDestinationAddImage(
+        destination, cgImage, [kCGImagePropertyOrientation as String: 6] as CFDictionary)
+      #expect(CGImageDestinationFinalize(destination))
+
+      let request = EncodeRequest(
+        source: source, widths: [240], outputDirectory: directory.appending(path: "out"), name: "rotated")
+      try await encodeVariants(request)
+      #expect(try await info(of: request.output(240))["Resolution"] == "240x320")
+    }
+  }
+
+  @Test(arguments: [[], [0], [-10], [160, 0]])
+  func refusesEmptyOrNonPositiveWidths(widths: [Int]) async throws {
+    try await withSyntheticEncode(gainMap: false, widths: widths) { request in
+      await #expect(throws: GainMapAVIFError("widths must be positive whole numbers")) {
+        try await encodeVariants(request)
+      }
+    }
+  }
+
+  @Test func aFailedEncodePreservesExistingOutputFiles() async throws {
+    try await withSyntheticEncode(gainMap: true, widths: [160, 641]) { request in
+      try FileManager.default.createDirectory(at: request.outputDirectory, withIntermediateDirectories: true)
+      let sentinel = request.outputDirectory.appending(path: "existing.avif")
+      let original = Data("keep".utf8)
+      try original.write(to: sentinel)
+
+      await #expect(throws: GainMapAVIFError.self) {
+        try await encodeVariants(request)
+      }
+      #expect(try Data(contentsOf: sentinel) == original)
+    }
+  }
+
+  @Test func refusesUnreadableSource() async throws {
+    try await withScratchDirectory { directory in
+      let missing = directory.appending(path: "missing.heic")
+      let request = EncodeRequest(
+        source: missing, widths: [160], outputDirectory: directory.appending(path: "out"), name: "missing")
+      await #expect(throws: GainMapAVIFError("cannot read \(missing.path)")) {
+        try await encodeVariants(request)
+      }
+      #expect(throws: GainMapAVIFError("cannot read \(missing.path)")) {
+        try photoMetadata(of: missing)
+      }
+    }
+  }
+
+  @Test func readsPositiveGPSAndPartialMetadata() async throws {
+    try await withScratchDirectory { directory in
+      let colorSpace = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+      let image = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+      let cgImage = try #require(CIContext().createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: colorSpace))
+      let source = directory.appending(path: "gps.jpg")
+      let destination = try #require(
+        CGImageDestinationCreateWithURL(source as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+      CGImageDestinationAddImage(
+        destination, cgImage,
+        [
+          kCGImagePropertyGPSDictionary as String: [
+            kCGImagePropertyGPSLatitude as String: 35.5, kCGImagePropertyGPSLatitudeRef as String: "N",
+            kCGImagePropertyGPSLongitude as String: 139.75, kCGImagePropertyGPSLongitudeRef as String: "E",
+          ]
+        ] as CFDictionary)
+      #expect(CGImageDestinationFinalize(destination))
+      #expect(try photoMetadata(of: source) == PhotoMetadata(date: nil, latitude: 35.5, longitude: 139.75))
+    }
   }
 }
 
